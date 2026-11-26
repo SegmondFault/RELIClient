@@ -1,0 +1,15 @@
+[server]
+url = "https://relic.example"
+token_environment = "RELIC_ACCESS_TOKEN"
+
+[publication_store]
+backend = "command"
+program = "uv"
+arguments = [
+  "run",
+  "fidb-relic-posting",
+  "--database",
+  "var/relic-publications.sqlite3",
+  "provider",
+]
+working_directory = "/path/to/FIDB-POC-unified"

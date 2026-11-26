@@ -1,0 +1,7 @@
+[server]
+url = "https://relic.example"
+token_environment = "RELIC_ACCESS_TOKEN"
+
+[publication_store]
+backend = "sqlite"
+path = "../state/publications.sqlite3"
