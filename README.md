@@ -4,6 +4,11 @@
 producers such as FIDB-gen and a RELIC server. It keeps local publication state
 separate from RELIC's authoritative submission state.
 
+RELIClient and FIDB-gen remain independent programs. RELIClient can use its own
+SQLite or JSONL ledger without FIDB-gen, and FIDB-gen does not require
+RELIClient for generation work. Their optional integration is a subprocess
+adapter over a versioned JSON-lines protocol, not a source-code dependency.
+
 This first implementation provides:
 
 - config-selected `sqlite`, `jsonl`, `command`, and `none` publication stores;
