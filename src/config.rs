@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     pub server: ServerConfig,
+    #[serde(default)]
+    pub identity: Option<IdentityConfig>,
     pub publication_store: PublicationStoreConfig,
 }
 
@@ -17,6 +19,14 @@ pub struct ServerConfig {
     pub url: String,
     #[serde(default = "default_token_environment")]
     pub token_environment: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityConfig {
+    pub key: PathBuf,
+    #[serde(default)]
+    pub key_passphrase_file: Option<PathBuf>,
 }
 
 fn default_token_environment() -> String {
@@ -50,6 +60,16 @@ impl ClientConfig {
             .with_context(|| format!("invalid config {}", path.display()))?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         config.publication_store.resolve_paths(base);
+        if let Some(identity) = &mut config.identity {
+            if identity.key.is_relative() {
+                identity.key = base.join(&identity.key);
+            }
+            if let Some(path) = &mut identity.key_passphrase_file
+                && path.is_relative()
+            {
+                *path = base.join(&*path);
+            }
+        }
         config.server.url = config.server.url.trim().trim_end_matches('/').to_string();
         Ok(config)
     }

@@ -2,25 +2,41 @@ use std::env;
 
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::ServerConfig;
+use crate::config::{IdentityConfig, ServerConfig};
+use crate::crypto::{Challenge, KeySigner, SignedBsim, sign_login};
 use crate::model::{PublicationRecord, PublicationState};
 
-#[derive(Debug, Deserialize)]
-struct SubmissionStatus {
-    submission_id: String,
-    kind: String,
-    status: String,
-    result: Option<Value>,
-    error: Option<String>,
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SubmissionStatus {
+    pub submission_id: String,
+    pub kind: String,
+    pub status: String,
+    pub result: Option<Value>,
+    pub error: Option<String>,
 }
 
 pub struct RelicApi {
     base_url: String,
     token: String,
     client: Client,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Identity {
+    pub user_id: String,
+    pub role: Option<String>,
+    pub owner_type: String,
+    pub public_key: String,
+    pub created_at: String,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: String,
 }
 
 impl RelicApi {
@@ -38,8 +54,89 @@ impl RelicApi {
         })
     }
 
-    pub fn submission(&self, submission_id: &str) -> Result<RemoteReceipt> {
-        let url = format!("{}/v1/submissions/{}", self.base_url, submission_id);
+    pub fn login(config: &ServerConfig, identity: &IdentityConfig) -> Result<Self> {
+        let base_url = config.url.trim_end_matches('/').to_string();
+        let client = Client::builder().build()?;
+        let signer =
+            KeySigner::from_openssh_file(&identity.key, identity.key_passphrase_file.as_deref())?;
+        let challenge_url = format!("{base_url}/v1/auth/challenge");
+        let response = client
+            .post(&challenge_url)
+            .json(&serde_json::json!({"purpose": "login"}))
+            .send()
+            .with_context(|| format!("could not request challenge from {challenge_url}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            bail!(
+                "RELIC returned {status} for login challenge: {}",
+                response.text().unwrap_or_default()
+            );
+        }
+        let challenge: Challenge = response.json()?;
+        let login_url = format!("{base_url}/v1/auth/login");
+        let response = client
+            .post(&login_url)
+            .json(&serde_json::json!({
+                "challenge_id": challenge.challenge_id,
+                "public_key": hex::encode(signer.public_key()),
+                "signature": sign_login(&challenge, &signer)?,
+            }))
+            .send()
+            .with_context(|| format!("could not log in to {login_url}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            bail!(
+                "RELIC returned {status} for login: {}",
+                response.text().unwrap_or_default()
+            );
+        }
+        let token: TokenResponse = response.json()?;
+        Ok(Self {
+            base_url,
+            token: token.access_token,
+            client,
+        })
+    }
+
+    pub fn authenticated(config: &ServerConfig, identity: Option<&IdentityConfig>) -> Result<Self> {
+        match env::var(&config.token_environment) {
+            Ok(_) => Self::from_config(config),
+            Err(_) => Self::login(
+                config,
+                identity.context("no bearer token or [identity] key configured")?,
+            ),
+        }
+    }
+
+    pub fn me(&self) -> Result<Identity> {
+        self.get_json("/v1/me")
+    }
+
+    pub fn submit_bsim(&self, submission: &SignedBsim) -> Result<SubmissionStatus> {
+        let url = format!("{}/v1/bsim", self.base_url);
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(submission)
+            .send()
+            .with_context(|| format!("could not submit BSim to {url}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            bail!(
+                "RELIC returned {status} for BSim submission: {}",
+                response.text().unwrap_or_default()
+            );
+        }
+        Ok(response.json()?)
+    }
+
+    pub fn inclusion_proof(&self, integrity_id: i64) -> Result<Value> {
+        self.get_json(&format!("/v1/integrity/{integrity_id}/proof"))
+    }
+
+    fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let url = format!("{}{}", self.base_url, path);
         let response = self
             .client
             .get(&url)
@@ -48,10 +145,17 @@ impl RelicApi {
             .with_context(|| format!("could not query {url}"))?;
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().unwrap_or_default();
-            bail!("RELIC returned {status} for submission {submission_id}: {body}");
+            bail!(
+                "RELIC returned {status} for {path}: {}",
+                response.text().unwrap_or_default()
+            );
         }
-        let status: SubmissionStatus = response.json()?;
+        Ok(response.json()?)
+    }
+
+    pub fn submission(&self, submission_id: &str) -> Result<RemoteReceipt> {
+        let status: SubmissionStatus =
+            self.get_json(&format!("/v1/submissions/{submission_id}"))?;
         let state = match status.status.as_str() {
             "pending" => PublicationState::Staged,
             "admitted" => PublicationState::Admitted,

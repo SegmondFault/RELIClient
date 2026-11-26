@@ -19,9 +19,10 @@ This first implementation provides:
 - JSON output on stdout and errors on stderr; and
 - a versioned JSON-lines command-provider protocol for host applications.
 
-Submitting and signing new objects is deliberately separate from the ledger.
-The client never infers that a local hash is admitted merely because an upload
-was attempted. `posted` means RELIC returned `admitted`.
+The client performs key-based login and can canonically sign and stage BSim
+objects. It never stores the private key or bearer token, and never infers that
+a local hash is admitted merely because an upload was attempted. `posted`
+means RELIC returned `admitted`.
 
 ## Build
 
@@ -42,6 +43,11 @@ Standalone SQLite:
 [server]
 url = "https://relic.example"
 token_environment = "RELIC_ACCESS_TOKEN"
+
+[identity]
+key = "/home/analyst/.ssh/relic_ed25519"
+# Optional for an encrypted key; this file must contain only the passphrase.
+key_passphrase_file = "/home/analyst/.config/relic/key-passphrase"
 
 [publication_store]
 backend = "sqlite"
@@ -90,6 +96,15 @@ relic-client --config relic-client.toml check \
 
 export RELIC_ACCESS_TOKEN='short-lived bearer token'
 relic-client --config relic-client.toml sync
+
+# Or omit RELIC_ACCESS_TOKEN and authenticate with [identity].
+relic-client --config relic-client.toml login
+
+relic-client --config relic-client.toml submit-bsim \
+  --analyst-id "$ANALYST_ID" --source-id "$SOURCE_ID" \
+  --object bsim.json --functions links.json
+
+relic-client --config relic-client.toml proof --integrity-id 42
 ```
 
 `sync` checks staged records with submission IDs against the configured RELIC

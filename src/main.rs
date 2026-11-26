@@ -1,9 +1,10 @@
 mod api;
 mod config;
+mod crypto;
 mod model;
 mod store;
 
-use std::path::PathBuf;
+use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -14,6 +15,7 @@ use uuid::Uuid;
 
 use crate::api::RelicApi;
 use crate::config::ClientConfig;
+use crate::crypto::{FunctionLink, KeySigner, object_sha256, sign_bsim};
 use crate::model::{PublicationQuery, PublicationRecord, PublicationState};
 
 #[derive(Debug, Parser)]
@@ -42,6 +44,14 @@ enum Command {
     Record(RecordArguments),
     /// Reconcile staged local receipts against RELIC's submission API.
     Sync(SyncArguments),
+    /// Authenticate with the configured Ed25519 key and show the account.
+    Login,
+    /// Show the authenticated account.
+    Me,
+    /// Sign and stage one BSim object, then record the receipt locally.
+    SubmitBsim(SubmitBsimArguments),
+    /// Fetch the MMR inclusion proof for an admitted integrity entry.
+    Proof(ProofArguments),
 }
 
 #[derive(Debug, Default, Args)]
@@ -106,6 +116,26 @@ struct SyncArguments {
     /// Recheck every receipt with a submission ID, rather than only staged ones.
     #[arg(long)]
     all: bool,
+}
+
+#[derive(Debug, Args)]
+struct SubmitBsimArguments {
+    #[arg(long)]
+    analyst_id: Uuid,
+    #[arg(long)]
+    source_id: Uuid,
+    #[arg(long)]
+    object: PathBuf,
+    #[arg(long)]
+    functions: PathBuf,
+    #[arg(long)]
+    bsim_id: Option<Uuid>,
+}
+
+#[derive(Debug, Args)]
+struct ProofArguments {
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+    integrity_id: i64,
 }
 
 #[derive(Serialize)]
@@ -201,7 +231,7 @@ fn main() -> Result<()> {
                 ..PublicationQuery::default()
             };
             let candidates = store.lookup(&query)?;
-            let api = RelicApi::from_config(&config.server)?;
+            let api = RelicApi::authenticated(&config.server, config.identity.as_ref())?;
             let mut report = SyncReport {
                 checked: 0,
                 admitted: 0,
@@ -230,6 +260,90 @@ fn main() -> Result<()> {
                 report.records.push(updated);
             }
             print_json(&report)
+        }
+        Command::Login | Command::Me => {
+            let api = RelicApi::authenticated(&config.server, config.identity.as_ref())?;
+            print_json(&api.me()?)
+        }
+        Command::SubmitBsim(arguments) => {
+            let identity = config
+                .identity
+                .as_ref()
+                .context("submit-bsim requires [identity] with an OpenSSH Ed25519 key")?;
+            let signer = KeySigner::from_openssh_file(
+                &identity.key,
+                identity.key_passphrase_file.as_deref(),
+            )?;
+            let object_json = String::from_utf8(fs::read(&arguments.object)?)?;
+            let functions: Vec<FunctionLink> =
+                serde_json::from_slice(&fs::read(&arguments.functions)?)?;
+            let submission = sign_bsim(
+                &signer,
+                arguments.bsim_id.unwrap_or_else(Uuid::new_v4),
+                arguments.analyst_id,
+                arguments.source_id,
+                object_json,
+                functions,
+            )?;
+            let api = RelicApi::authenticated(&config.server, Some(identity))?;
+            let receipt = api.submit_bsim(&submission)?;
+            let checked_at = now()?;
+            let object_sha256 = object_sha256(&submission.object_json);
+            let mut store = store::open(&config.publication_store)?;
+            store.initialise()?;
+            let previous = store
+                .lookup(&PublicationQuery {
+                    object_type: Some("bsim".to_string()),
+                    object_sha256: Some(object_sha256.clone()),
+                    server_url: Some(config.server.url.clone()),
+                    submission_id: Some(receipt.submission_id.clone()),
+                    ..PublicationQuery::default()
+                })?
+                .into_iter()
+                .next();
+            let state = match receipt.status.as_str() {
+                "pending" => PublicationState::Staged,
+                "admitted" => PublicationState::Admitted,
+                "rejected" => PublicationState::Rejected,
+                other => anyhow::bail!("RELIC returned unknown submission status {other:?}"),
+            };
+            let integrity_id = receipt
+                .result
+                .as_ref()
+                .and_then(|result| result.get("integrity_id"))
+                .and_then(serde_json::Value::as_i64);
+            let record = PublicationRecord {
+                local_publication_id: previous
+                    .as_ref()
+                    .map_or_else(Uuid::new_v4, |record| record.local_publication_id),
+                object_type: "bsim".to_string(),
+                object_sha256,
+                server_url: config.server.url.clone(),
+                submission_id: Some(receipt.submission_id.clone()),
+                remote_object_id: (state == PublicationState::Admitted)
+                    .then(|| receipt.submission_id.clone()),
+                state,
+                posted_at: previous
+                    .as_ref()
+                    .map_or_else(|| checked_at.clone(), |record| record.posted_at.clone()),
+                confirmed_at: if state.posted() {
+                    previous
+                        .as_ref()
+                        .and_then(|record| record.confirmed_at.clone())
+                        .or_else(|| Some(checked_at.clone()))
+                } else {
+                    None
+                },
+                last_checked_at: checked_at,
+                integrity_id,
+                error: receipt.error.clone(),
+            };
+            let record = store.record(&record)?;
+            print_json(&serde_json::json!({"submission": receipt, "publication": record}))
+        }
+        Command::Proof(arguments) => {
+            let api = RelicApi::authenticated(&config.server, config.identity.as_ref())?;
+            print_json(&api.inclusion_proof(arguments.integrity_id)?)
         }
     }
 }
