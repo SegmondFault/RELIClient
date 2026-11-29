@@ -24,6 +24,7 @@ This implementation provides:
   and local receipt tracking);
 - authenticated catalogue list/get operations for viewers, analysts and
   moderators;
+- ordered aggregate-FIDBF membership inspection from both the CLI and TUI;
 - digest-checked FIDBF downloads that are only renamed into place after both
   SHA-256 and MD5 match the server's catalogue headers;
 - a zero-argument DOS-style operator console with role-aware Queries, Uploads,
@@ -106,7 +107,9 @@ scriptable commands. It separates the demo into five role-aware screens:
 - **Queries** lists server batches, BSim objects, FIDBF objects and integrity
   rows. `[`/`]` changes collection, `/` performs an exact UUID, integrity-ID or
   SHA-256 lookup, and `d` downloads a selected FIDBF with SHA-256 and MD5
-  verification.
+  verification. On a selected FIDBF, `m` retrieves the authoritative ordered
+  binary membership so aggregate files can be audited without trusting the
+  nullable legacy `fidbf.binary_id` compatibility pointer.
 - **Uploads** is visible only to an analyst identity. Its three `[`/`]` views
   distinguish the read-only local artifact corpus, complete upload-ready
   producer batches shown as a local-to-RELIC diff, and the live RELIC batch
@@ -222,6 +225,7 @@ relic-client --config viewer.toml catalogue batches --limit 100
 relic-client --config viewer.toml catalogue binaries \
   --filter batch_id="$BATCH_ID"
 relic-client --config viewer.toml get fidbf "$FIDBF_ID"
+relic-client --config viewer.toml fidbf-memberships "$FIDBF_ID"
 relic-client --config viewer.toml download-fidbf "$FIDBF_ID" \
   --output downloaded.fidbf
 

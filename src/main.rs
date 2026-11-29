@@ -88,6 +88,8 @@ enum Command {
     Get(GetArguments),
     /// Download and verify the exact bytes of one FIDBF object.
     DownloadFidbf(DownloadFidbfArguments),
+    /// List every binary declared as a member of one aggregate FIDBF.
+    FidbfMemberships(FidbfMembershipsArguments),
     /// Inspect and compare indexed function signatures from BSim bundles.
     Bsim {
         #[command(subcommand)]
@@ -350,6 +352,11 @@ struct DownloadFidbfArguments {
     fidbf_id: Uuid,
     #[arg(long)]
     output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct FidbfMembershipsArguments {
+    fidbf_id: Uuid,
 }
 
 #[derive(Debug, Args)]
@@ -811,6 +818,10 @@ fn main() -> Result<()> {
         Command::DownloadFidbf(arguments) => {
             let api = RelicApi::authenticated(&config.server, config.identity.as_ref())?;
             print_json(&api.download_fidbf(&arguments.fidbf_id.to_string(), &arguments.output)?)
+        }
+        Command::FidbfMemberships(arguments) => {
+            let api = RelicApi::authenticated(&config.server, config.identity.as_ref())?;
+            print_json(&api.fidbf_memberships(&arguments.fidbf_id.to_string())?)
         }
         Command::Bsim { command } => {
             let api = RelicApi::authenticated(&config.server, config.identity.as_ref())?;

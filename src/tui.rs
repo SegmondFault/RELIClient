@@ -188,6 +188,7 @@ enum WorkerRequest {
     BatchMembers(Uuid),
     Query(QueryKind, String),
     InclusionProof(i64),
+    FidbfMemberships(String),
     DownloadFidbf(String, PathBuf),
     Sync,
     UnsignedProbe,
@@ -201,6 +202,7 @@ enum WorkerResponse {
     BatchMembers(Uuid, Result<Vec<BatchMemberRecord>, String>),
     Query(QueryKind, String, Result<Vec<Value>, String>),
     InclusionProof(i64, Result<Value, String>),
+    FidbfMemberships(String, Result<Value, String>),
     Download(Result<Value, String>),
     Sync(Result<String, String>),
     UnsignedProbe(Result<Value, String>),
@@ -354,6 +356,13 @@ impl App {
                 }
                 Err(error) => self.status = format!("Inclusion proof failed: {error}"),
             },
+            WorkerResponse::FidbfMemberships(fidbf_id, result) => match result {
+                Ok(memberships) => {
+                    self.status = format!("Loaded aggregate membership for FIDBF {fidbf_id}.");
+                    self.result = Some(memberships);
+                }
+                Err(error) => self.status = format!("FIDBF membership lookup failed: {error}"),
+            },
             WorkerResponse::Download(result) => match result {
                 Ok(value) => {
                     self.status = "FIDBF downloaded; SHA-256 and MD5 both verified.".to_string();
@@ -427,6 +436,13 @@ impl App {
                 if let Some(id) = self.selected_query_id("fidbf_id") {
                     self.input = format!("./{id}.fidbf");
                     self.input_mode = Some(InputMode::Download { fidbf_id: id });
+                }
+            }
+            KeyCode::Char('m')
+                if self.view == View::Queries && self.query_kind == QueryKind::Fidbf =>
+            {
+                if let Some(id) = self.selected_query_id("fidbf_id") {
+                    return Some(WorkerRequest::FidbfMemberships(id));
                 }
             }
             KeyCode::Char('s') if self.view == View::Uploads => {
@@ -777,6 +793,12 @@ fn worker(
                     .and_then(|api| api.inclusion_proof(integrity_id))
                     .map_err(|error| format!("{error:#}"));
                 WorkerResponse::InclusionProof(integrity_id, result)
+            }
+            WorkerRequest::FidbfMemberships(fidbf_id) => {
+                let result = ensure_authenticated(&mut api, &config)
+                    .and_then(|api| api.fidbf_memberships(&fidbf_id))
+                    .map_err(|error| format!("{error:#}"));
+                WorkerResponse::FidbfMemberships(fidbf_id, result)
             }
             WorkerRequest::DownloadFidbf(fidbf_id, output) => {
                 let result = ensure_authenticated(&mut api, &config)
@@ -1610,6 +1632,10 @@ fn render_queries(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 "d downloads this FIDBF and verifies SHA-256 + MD5",
                 Style::default().fg(DOS_MUTED),
             ));
+            lines.push(Line::styled(
+                "m lists the ordered binary membership of this FIDBF",
+                Style::default().fg(DOS_MUTED),
+            ));
         }
     } else {
         lines.push(Line::from("No remote records matched this query."));
@@ -2118,9 +2144,10 @@ fn query_summary(kind: QueryKind, row: &Value) -> Line<'static> {
             short_text(&json_field(row, &["sha256"]), 16)
         ),
         QueryKind::Fidbf => format!(
-            "{}  {}",
+            "{}  {}  {} member(s)",
             json_field(row, &["fidbf_id"]),
-            short_text(&json_field(row, &["sha256"]), 16)
+            short_text(&json_field(row, &["sha256"]), 16),
+            json_field(row, &["member_count"])
         ),
         QueryKind::Integrity => format!(
             "#{:<6} {:<8} {}",
@@ -2217,6 +2244,7 @@ fn render_help(frame: &mut Frame<'_>) {
             Line::from("Enter                      inspect, prove, or switch profile"),
             Line::from("/ (Queries)                exact ID or SHA-256 lookup"),
             Line::from("d (FIDBF query)             download and verify SHA-256 + MD5"),
+            Line::from("m (FIDBF query)             inspect ordered binary membership"),
             Line::from("[ / ] (Uploads)             local diff / online batch catalogue"),
             Line::from("u (Uploads)                 upload selected complete local batch"),
             Line::from("a (Uploads)                 full sync all eligible local batches"),
