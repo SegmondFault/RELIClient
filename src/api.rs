@@ -352,6 +352,10 @@ impl RelicApi {
         self.get_json(&format!("/v1/{resource}/{identifier}"))
     }
 
+    pub fn fidbf_memberships(&self, fidbf_id: &str) -> Result<Value> {
+        self.get_json(&format!("/v1/fidbf/{fidbf_id}/memberships"))
+    }
+
     pub fn bsim_signatures(&self, bsim_id: &str) -> Result<Value> {
         self.get_json(&format!("/v1/bsim/{bsim_id}/signatures"))
     }
