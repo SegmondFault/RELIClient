@@ -24,6 +24,8 @@ pub struct ServerConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityConfig {
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub key: PathBuf,
     #[serde(default)]
     pub key_passphrase_file: Option<PathBuf>,
@@ -61,6 +63,11 @@ impl ClientConfig {
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         config.publication_store.resolve_paths(base);
         if let Some(identity) = &mut config.identity {
+            identity.display_name = identity
+                .display_name
+                .take()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
             if identity.key.is_relative() {
                 identity.key = base.join(&identity.key);
             }

@@ -138,11 +138,15 @@ pub fn sign_bsim(
     object_json: String,
     functions: Vec<FunctionLink>,
 ) -> Result<SignedBsim> {
-    if !serde_json::from_str::<serde_json::Value>(&object_json)?.is_object() {
+    let object: serde_json::Value = serde_json::from_str(&object_json)?;
+    if !object.is_object() {
         bail!("BSim object must be a JSON object");
     }
-    if functions.is_empty() || functions.len() > 10_000 {
-        bail!("BSim submission must contain 1 to 10000 function links");
+    let is_bundle = object.get("bundle").is_some();
+    if functions.len() > 10_000 || (!is_bundle && functions.is_empty()) {
+        bail!(
+            "a non-bundle BSim submission must contain 1 to 10000 function links; a bundle may contain 0 to 10000"
+        );
     }
     let mut links: Vec<[u8; 32]> = functions
         .iter()

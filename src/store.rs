@@ -6,19 +6,28 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::config::PublicationStoreConfig;
 use crate::model::{
-    ProviderRequest, ProviderResponse, PublicationQuery, PublicationRecord, PublicationState,
-    STORE_PROTOCOL,
+    BatchMemberRecord, BatchQuery, LocalArtifactRecord, ProviderRequest, ProviderResponse,
+    PublicationBatchRecord, PublicationQuery, PublicationRecord, PublicationState, STORE_PROTOCOL,
 };
 
 pub trait PublicationStore {
     fn initialise(&mut self) -> Result<()>;
     fn lookup(&mut self, query: &PublicationQuery) -> Result<Vec<PublicationRecord>>;
     fn record(&mut self, record: &PublicationRecord) -> Result<PublicationRecord>;
+    fn lookup_batches(&mut self, _query: &BatchQuery) -> Result<Vec<PublicationBatchRecord>> {
+        bail!("batch status requires a batch-aware command provider")
+    }
+    fn batch_members(&mut self, _local_batch_id: Uuid) -> Result<Vec<BatchMemberRecord>> {
+        bail!("batch membership requires a batch-aware command provider")
+    }
+    fn local_inventory(&mut self) -> Result<Vec<LocalArtifactRecord>> {
+        bail!("local corpus inventory requires an inventory-aware command provider")
+    }
 }
 
 pub fn open(config: &PublicationStoreConfig) -> Result<Box<dyn PublicationStore>> {
@@ -42,6 +51,9 @@ fn matches_query(record: &PublicationRecord, query: &PublicationQuery) -> bool {
     query
         .local_publication_id
         .is_none_or(|value| value == record.local_publication_id)
+        && query
+            .local_batch_id
+            .is_none_or(|value| record.local_batch_id == Some(value))
         && query
             .object_type
             .as_ref()
@@ -99,13 +111,20 @@ impl PublicationStore for SqliteStore {
     fn initialise(&mut self) -> Result<()> {
         let connection = self.connection()?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version != 0 && version != 1 {
+        if !matches!(version, 0..=2) {
             bail!("unsupported publication-store schema version {version}");
+        }
+        if version == 1 {
+            connection.execute(
+                "ALTER TABLE relic_publication ADD COLUMN local_batch_id TEXT",
+                [],
+            )?;
         }
         connection.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS relic_publication (
                 local_publication_id TEXT PRIMARY KEY,
+                local_batch_id TEXT,
                 object_type TEXT NOT NULL,
                 object_sha256 TEXT NOT NULL,
                 server_url TEXT NOT NULL,
@@ -125,7 +144,9 @@ impl PublicationStore for SqliteStore {
                 ON relic_publication(server_url, object_type, object_sha256);
             CREATE INDEX IF NOT EXISTS relic_publication_state
                 ON relic_publication(state, last_checked_at);
-            PRAGMA user_version = 1;
+            CREATE INDEX IF NOT EXISTS relic_publication_batch
+                ON relic_publication(local_batch_id, last_checked_at);
+            PRAGMA user_version = 2;
             ",
         )?;
         secure_file(&self.path)?;
@@ -136,7 +157,7 @@ impl PublicationStore for SqliteStore {
         self.initialise()?;
         let connection = self.connection()?;
         let mut statement = connection.prepare(
-            "SELECT local_publication_id, object_type, object_sha256, server_url,
+            "SELECT local_publication_id, local_batch_id, object_type, object_sha256, server_url,
                     submission_id, remote_object_id, state, posted_at, confirmed_at,
                     last_checked_at, integrity_id, error
                FROM relic_publication
@@ -160,7 +181,7 @@ impl PublicationStore for SqliteStore {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         let previous = transaction.query_row(
-            "SELECT local_publication_id, object_type, object_sha256, server_url,
+            "SELECT local_publication_id, local_batch_id, object_type, object_sha256, server_url,
                     submission_id, remote_object_id, state, posted_at, confirmed_at,
                     last_checked_at, integrity_id, error
                FROM relic_publication WHERE local_publication_id = ?1",
@@ -169,7 +190,8 @@ impl PublicationStore for SqliteStore {
         );
         match previous {
             Ok(previous) => {
-                if previous.object_type != candidate.object_type
+                if previous.local_batch_id != candidate.local_batch_id
+                    || previous.object_type != candidate.object_type
                     || previous.object_sha256 != candidate.object_sha256
                     || previous.server_url != candidate.server_url
                 {
@@ -182,10 +204,10 @@ impl PublicationStore for SqliteStore {
         }
         transaction.execute(
             "INSERT INTO relic_publication (
-                 local_publication_id, object_type, object_sha256, server_url,
+                 local_publication_id, local_batch_id, object_type, object_sha256, server_url,
                  submission_id, remote_object_id, state, posted_at, confirmed_at,
                  last_checked_at, integrity_id, error
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(local_publication_id) DO UPDATE SET
                  submission_id=excluded.submission_id,
                  remote_object_id=excluded.remote_object_id,
@@ -196,6 +218,7 @@ impl PublicationStore for SqliteStore {
                  error=excluded.error",
             params![
                 candidate.local_publication_id.to_string(),
+                candidate.local_batch_id.map(|value| value.to_string()),
                 candidate.object_type,
                 candidate.object_sha256,
                 candidate.server_url,
@@ -216,7 +239,8 @@ impl PublicationStore for SqliteStore {
 
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublicationRecord> {
     let local_id: String = row.get(0)?;
-    let state: String = row.get(6)?;
+    let local_batch_id: Option<String> = row.get(1)?;
+    let state: String = row.get(7)?;
     Ok(PublicationRecord {
         local_publication_id: Uuid::parse_str(&local_id).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
@@ -225,14 +249,24 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublicationRecord>
                 Box::new(error),
             )
         })?,
-        object_type: row.get(1)?,
-        object_sha256: row.get(2)?,
-        server_url: row.get(3)?,
-        submission_id: row.get(4)?,
-        remote_object_id: row.get(5)?,
+        local_batch_id: local_batch_id
+            .map(|value| Uuid::parse_str(&value))
+            .transpose()
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
+        object_type: row.get(2)?,
+        object_sha256: row.get(3)?,
+        server_url: row.get(4)?,
+        submission_id: row.get(5)?,
+        remote_object_id: row.get(6)?,
         state: state.parse::<PublicationState>().map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
-                6,
+                7,
                 rusqlite::types::Type::Text,
                 Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -240,11 +274,11 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublicationRecord>
                 )),
             )
         })?,
-        posted_at: row.get(7)?,
-        confirmed_at: row.get(8)?,
-        last_checked_at: row.get(9)?,
-        integrity_id: row.get(10)?,
-        error: row.get(11)?,
+        posted_at: row.get(8)?,
+        confirmed_at: row.get(9)?,
+        last_checked_at: row.get(10)?,
+        integrity_id: row.get(11)?,
+        error: row.get(12)?,
     })
 }
 
@@ -306,7 +340,8 @@ impl PublicationStore for JsonlStore {
             .into_iter()
             .find(|item| item.local_publication_id == candidate.local_publication_id)
         {
-            if previous.object_type != candidate.object_type
+            if previous.local_batch_id != candidate.local_batch_id
+                || previous.object_type != candidate.object_type
                 || previous.object_sha256 != candidate.object_sha256
                 || previous.server_url != candidate.server_url
             {
@@ -332,11 +367,11 @@ struct CommandStore {
 }
 
 impl CommandStore {
-    fn request<T: Serialize>(
+    fn request<T: Serialize, R: DeserializeOwned>(
         &self,
         operation: &'static str,
         payload: T,
-    ) -> Result<Vec<PublicationRecord>> {
+    ) -> Result<Vec<R>> {
         let request_id = Uuid::new_v4();
         let request = ProviderRequest {
             protocol: STORE_PROTOCOL,
@@ -371,7 +406,7 @@ impl CommandStore {
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
-        let response: ProviderResponse = serde_json::from_slice(&output.stdout)
+        let response: ProviderResponse<R> = serde_json::from_slice(&output.stdout)
             .context("provider did not return one valid JSON response")?;
         if response.protocol != STORE_PROTOCOL || response.request_id != request_id {
             bail!("provider response did not match the request protocol or ID");
@@ -388,7 +423,7 @@ impl CommandStore {
 
 impl PublicationStore for CommandStore {
     fn initialise(&mut self) -> Result<()> {
-        self.request("initialise", serde_json::json!({}))?;
+        let _: Vec<PublicationRecord> = self.request("initialise", serde_json::json!({}))?;
         Ok(())
     }
 
@@ -397,11 +432,26 @@ impl PublicationStore for CommandStore {
     }
 
     fn record(&mut self, record: &PublicationRecord) -> Result<PublicationRecord> {
-        let records = self.request("record", record)?;
+        let records: Vec<PublicationRecord> = self.request("record", record)?;
         if records.len() != 1 {
             bail!("provider record response must contain exactly one record");
         }
         Ok(records.into_iter().next().expect("length checked"))
+    }
+
+    fn lookup_batches(&mut self, query: &BatchQuery) -> Result<Vec<PublicationBatchRecord>> {
+        self.request("batch_lookup", query)
+    }
+
+    fn batch_members(&mut self, local_batch_id: Uuid) -> Result<Vec<BatchMemberRecord>> {
+        self.request(
+            "batch_members",
+            serde_json::json!({"local_batch_id": local_batch_id}),
+        )
+    }
+
+    fn local_inventory(&mut self) -> Result<Vec<LocalArtifactRecord>> {
+        self.request("local_inventory", serde_json::json!({}))
     }
 }
 
